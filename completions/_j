@@ -1,0 +1,21 @@
+#compdef j
+
+_j() {
+    _arguments -s \
+        '(-q --queue)'{-q,--queue}'[Show active queue only (skip sacct history)]' \
+        '(-H --hours)'{-H,--hours}'[History lookback window in hours]:hours:(6 12 24 48 72 168)' \
+        '(-n --limit)'{-n,--limit}'[Max recent history rows to display]:limit:(5 8 10 20 50)' \
+        '(-a --all)'{-a,--all}'[Show all recent jobs without row limit]' \
+        '(-p --paths)'{-p,--paths}'[Show full untruncated working directory under each job]' \
+        '(-W --no-wd)'{-W,--no-wd}'[Hide working directory column/sublines]' \
+        '(-d --detail)'{-d,--detail}'[Show detailed info card for a specific job ID]:jobid:' \
+        '(-u --user)'{-u,--user}'[Slurm username]:user:_users' \
+        '(-w --watch)'{-w,--watch}'[Auto-refresh interval in seconds]::seconds:(10 15 30 60)' \
+        '--color[Force ANSI colors even when piped]' \
+        '--no-color[Disable ANSI colors]' \
+        '(-V --version)'{-V,--version}'[Show version]' \
+        '(-h --help)'{-h,--help}'[Show help message]' \
+        '::jobid:'
+}
+
+_j "$@"

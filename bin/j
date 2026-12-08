@@ -1,0 +1,1297 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+j - A clean, modern Slurm job status dashboard for HPC clusters.
+Zero external dependencies; compatible with Python 3.6+.
+"""
+
+import argparse
+import datetime
+import getpass
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+
+VERSION = "1.1.0"
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+SLURM_SEARCH_DIRS = (
+    "/opt/slurm/bin",
+    "/usr/local/slurm/bin",
+    "/usr/bin",
+    "/bin",
+    "/usr/local/bin",
+)
+
+
+# ---------------------------------------------------------------------------
+# Color & Terminal Helpers
+# ---------------------------------------------------------------------------
+
+class Theme(object):
+    def __init__(self, enabled):
+        self.enabled = enabled
+
+    def c(self, code, text):
+        if not self.enabled:
+            return text
+        return "\x1b[{}m{}\x1b[0m".format(code, text)
+
+    def bold(self, text):        return self.c("1", text)
+    def dim(self, text):         return self.c("2", text)
+    def muted(self, text):       return self.c("38;5;244", text)
+    def border(self, text):      return self.c("38;5;240", text)
+    def rule(self, text):        return self.c("38;5;238", text)
+    def cyan(self, text):        return self.c("38;5;81", text)
+    def cyan_b(self, text):      return self.c("1;38;5;81", text)
+    def blue(self, text):        return self.c("38;5;75", text)
+    def blue_b(self, text):      return self.c("1;38;5;75", text)
+    def green(self, text):       return self.c("38;5;78", text)
+    def green_b(self, text):     return self.c("1;38;5;78", text)
+    def yellow(self, text):      return self.c("38;5;221", text)
+    def yellow_b(self, text):    return self.c("1;38;5;221", text)
+    def orange(self, text):      return self.c("38;5;214", text)
+    def red(self, text):         return self.c("38;5;203", text)
+    def red_b(self, text):       return self.c("1;38;5;203", text)
+    def magenta(self, text):     return self.c("38;5;213", text)
+    def magenta_b(self, text):   return self.c("1;38;5;213", text)
+    def teal(self, text):        return self.c("38;5;43", text)
+    def white_b(self, text):     return self.c("1;38;5;255", text)
+
+
+def visible_len(s):
+    return len(ANSI_RE.sub("", s))
+
+
+def pad_r(s, width):
+    v = visible_len(s)
+    if v >= width:
+        return s
+    return s + (" " * (width - v))
+
+
+def trunc_tail(s, width):
+    if width <= 0:
+        return ""
+    if len(s) <= width:
+        return s
+    if width == 1:
+        return "…"
+    return s[: width - 1] + "…"
+
+
+def trunc_head(s, width):
+    if width <= 0:
+        return ""
+    if len(s) <= width:
+        return s
+    if width == 1:
+        return "…"
+    return "…" + s[-(width - 1):]
+
+
+def get_term_width():
+    try:
+        cols = shutil.get_terminal_size((120, 40)).columns
+    except Exception:
+        cols = 120
+    return max(76, min(cols, 168))
+
+
+# ---------------------------------------------------------------------------
+# Cluster & Binary Discovery
+# ---------------------------------------------------------------------------
+
+def find_slurm_bin(name):
+    found = shutil.which(name)
+    if found:
+        return found
+    for d in SLURM_SEARCH_DIRS:
+        cand = os.path.join(d, name)
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def detect_cluster():
+    host = socket.gethostname()
+    short_host = host.split(".")[0]
+    cluster = (
+        os.environ.get("J_CLUSTER")
+        or os.environ.get("SLURM_CLUSTER_NAME")
+        or short_host
+    )
+    accent = os.environ.get("J_COLOR", "cyan").strip().lower()
+    if accent not in ("cyan", "magenta", "blue", "green", "yellow"):
+        accent = "cyan"
+    return cluster, short_host, accent
+
+
+def get_badge_fn(th, accent):
+    return {
+        "cyan": th.cyan_b,
+        "magenta": th.magenta_b,
+        "blue": th.blue_b,
+        "green": th.green_b,
+        "yellow": th.yellow_b,
+    }.get(accent, th.cyan_b)
+
+
+def run_cmd(cmd, timeout=15):
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+            timeout=timeout,
+        )
+        return proc.returncode, proc.stdout, proc.stderr
+    except subprocess.TimeoutExpired:
+        return 124, "", "command timed out"
+    except Exception as exc:
+        return 1, "", str(exc)
+
+
+# ---------------------------------------------------------------------------
+# Parsing Helpers (Time, Memory, TRES, Paths)
+# ---------------------------------------------------------------------------
+
+def parse_slurm_duration(s):
+    """Parse Slurm duration ([D-]HH:MM:SS or MM:SS) into seconds, or None."""
+    if not s:
+        return None
+    s = s.strip()
+    if s in ("UNLIMITED", "NOT_SET", "INVALID", "N/A", "Partition_Limit", ""):
+        return None
+    days = 0
+    if "-" in s:
+        d_part, rest = s.split("-", 1)
+        try:
+            days = int(d_part)
+        except ValueError:
+            return None
+    else:
+        rest = s
+    parts = rest.split(":")
+    try:
+        if len(parts) == 3:
+            h, m, sec = int(parts[0]), int(parts[1]), int(parts[2])
+        elif len(parts) == 2:
+            h, m, sec = 0, int(parts[0]), int(parts[1])
+        elif len(parts) == 1:
+            h, m, sec = 0, int(parts[0]), 0
+        else:
+            return None
+    except ValueError:
+        return None
+    return days * 86400 + h * 3600 + m * 60 + sec
+
+
+def fmt_duration_compact(seconds):
+    """Compact human duration: 45s, 7m18s, 1h56m, 1d02h."""
+    if seconds is None:
+        return "--"
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return "{}s".format(seconds)
+    mins, sec = divmod(seconds, 60)
+    if mins < 60:
+        return "{}m{:02d}s".format(mins, sec)
+    hours, mins = divmod(mins, 60)
+    if hours < 24:
+        return "{}h{:02d}m".format(hours, mins)
+    days, hours = divmod(hours, 24)
+    return "{}d{:02d}h".format(days, hours)
+
+
+def fmt_limit_compact(seconds, raw=""):
+    if seconds is None:
+        if raw and raw.upper() == "UNLIMITED":
+            return "∞"
+        return "--"
+    seconds = max(0, int(seconds))
+    if seconds % 86400 == 0 and seconds >= 86400:
+        return "{}d".format(seconds // 86400)
+    if seconds % 3600 == 0 and seconds >= 3600:
+        return "{}h".format(seconds // 3600)
+    if seconds % 60 == 0 and seconds < 3600:
+        return "{}m".format(seconds // 60)
+    return fmt_duration_compact(seconds)
+
+
+def parse_iso_dt(s):
+    if not s or s in ("Unknown", "N/A", "NONE"):
+        return None
+    s = s.strip()
+    for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S"):
+        try:
+            return datetime.datetime.strptime(s, fmt)
+        except ValueError:
+            pass
+    return None
+
+
+def fmt_ago(dt, now):
+    if dt is None:
+        return "--"
+    delta = int((now - dt).total_seconds())
+    if delta < 0:
+        return "in " + fmt_duration_compact(-delta)
+    if delta < 60:
+        return "just now"
+    if delta < 3600:
+        return "{}m ago".format(delta // 60)
+    if delta < 86400:
+        return "{}h ago".format(delta // 3600)
+    return "{}d ago".format(delta // 86400)
+
+
+def parse_mem_to_mb(mem_str, cpus=1, nodes=1):
+    """Parse Slurm memory strings like '380G', '64000M', '4Gc', '16Gn', '1.5T' -> MB."""
+    if not mem_str:
+        return 0.0
+    s = mem_str.strip()
+    if not s or s in ("0", "N/A", "None"):
+        return 0.0
+    per_cpu = False
+    per_node = False
+    if s.endswith("c"):
+        per_cpu = True
+        s = s[:-1]
+    elif s.endswith("n"):
+        per_node = True
+        s = s[:-1]
+    m = re.match(r"^([0-9]+(?:\.[0-9]+)?)\s*([KMGTP]?)$", s, re.IGNORECASE)
+    if not m:
+        return 0.0
+    val = float(m.group(1))
+    unit = m.group(2).upper()
+    mult = {
+        "": 1.0,
+        "K": 1.0 / 1024.0,
+        "M": 1.0,
+        "G": 1024.0,
+        "T": 1024.0 * 1024.0,
+        "P": 1024.0 * 1024.0 * 1024.0,
+    }.get(unit, 1.0)
+    mb = val * mult
+    if per_cpu:
+        mb *= max(1, cpus)
+    elif per_node:
+        mb *= max(1, nodes)
+    return mb
+
+
+def fmt_mem(mb):
+    if not mb or mb <= 0:
+        return ""
+    if mb >= 1024.0 * 1024.0:
+        tb = mb / (1024.0 * 1024.0)
+        return "{:.1f}T".format(tb) if tb < 10 else "{:.0f}T".format(tb)
+    if mb >= 1024.0:
+        gb = mb / 1024.0
+        if abs(gb - round(gb)) < 0.05 or gb >= 10:
+            return "{:.0f}G".format(round(gb))
+        return "{:.1f}G".format(gb)
+    return "{:.0f}M".format(mb)
+
+
+def parse_gpus_from_gres(gres_str, nodes=1):
+    """Parse squeue %b (TRES_PER_NODE) like 'gres/gpu:1', 'gres/gpu:a100:2', 'N/A'."""
+    if not gres_str or gres_str in ("N/A", "(null)", "None"):
+        return 0, ""
+    total = 0
+    gtype = ""
+    for item in gres_str.split(","):
+        item = item.strip()
+        if "gpu" not in item.lower():
+            continue
+        cleaned = re.sub(r"^gres[/:]", "", item, flags=re.IGNORECASE)
+        parts = cleaned.split(":")
+        last = re.sub(r"\(.*\)$", "", parts[-1])
+        try:
+            cnt = int(last)
+        except ValueError:
+            cnt = 1
+        total += cnt * max(1, nodes)
+        if len(parts) >= 3 and parts[1] and not parts[1].isdigit():
+            gtype = parts[1].upper()
+    return total, gtype
+
+
+def parse_tres(tres_str):
+    """Parse sacct AllocTRES/ReqTRES string -> (cpus, gpus, gpu_type, mem_mb, nodes)."""
+    cpus = 0
+    gpus = 0
+    gtype = ""
+    mem_mb = 0.0
+    nodes = 1
+    if not tres_str:
+        return cpus, gpus, gtype, mem_mb, nodes
+    for item in tres_str.split(","):
+        if "=" not in item:
+            continue
+        k, v = item.split("=", 1)
+        k = k.strip()
+        v = v.strip()
+        if k == "cpu":
+            try:
+                cpus = int(v)
+            except ValueError:
+                pass
+        elif k == "node":
+            try:
+                nodes = int(v)
+            except ValueError:
+                pass
+        elif k == "mem":
+            mem_mb = parse_mem_to_mb(v)
+        elif k == "gres/gpu":
+            try:
+                gpus = int(v)
+            except ValueError:
+                pass
+        elif k.startswith("gres/gpu:"):
+            sub = k.split(":", 1)[1]
+            if sub:
+                gtype = sub.upper()
+            if gpus == 0:
+                try:
+                    gpus = int(v)
+                except ValueError:
+                    pass
+    return cpus, gpus, gtype, mem_mb, nodes
+
+
+def shorten_workdir(path, home, max_w, full=False):
+    if not path or path in ("(null)", "N/A"):
+        return "--"
+    p = path
+    if not full and home:
+        if p == home:
+            p = "~"
+        elif p.startswith(home + "/"):
+            p = "~/" + p[len(home) + 1:]
+    if full or max_w <= 0 or len(p) <= max_w:
+        return p
+    # Preserve the rightmost path segments with …/
+    parts = p.split("/")
+    tail = parts[-1]
+    if len(tail) + 2 <= max_w:
+        acc = tail
+        for seg in reversed(parts[:-1]):
+            cand = seg + "/" + acc
+            if len(cand) + 2 <= max_w:
+                acc = cand
+            else:
+                break
+        return "…/" + acc
+    return trunc_head(p, max_w)
+
+
+# ---------------------------------------------------------------------------
+# Slurm Queries
+# ---------------------------------------------------------------------------
+
+def fetch_active_jobs(user):
+    squeue = find_slurm_bin("squeue")
+    if not squeue:
+        return None, "squeue not found in PATH or standard Slurm directories"
+
+    sep = "\x1f"
+    fields = ["%i", "%P", "%j", "%t", "%T", "%M", "%l", "%D", "%C", "%m", "%b", "%R", "%V", "%S", "%Z"]
+    cmd = [squeue, "-u", user, "-h", "-o", sep.join(fields)]
+    rc, out, err = run_cmd(cmd)
+    if rc != 0:
+        return None, err.strip() or "squeue failed (exit {})".format(rc)
+
+    jobs = []
+    for line in out.splitlines():
+        if not line.strip():
+            continue
+        cols = line.split(sep)
+        if len(cols) < len(fields):
+            cols += [""] * (len(fields) - len(cols))
+        (jobid, part, name, st_short, st_full, t_used, t_lim,
+         nodes_s, cpus_s, mem_s, gres_s, nodelist, submit_s, start_s, workdir) = cols[:15]
+
+        try:
+            nodes = int(nodes_s)
+        except ValueError:
+            nodes = 1
+        try:
+            cpus = int(cpus_s)
+        except ValueError:
+            cpus = 0
+
+        gpus, gtype = parse_gpus_from_gres(gres_s, nodes=nodes)
+        mem_mb = parse_mem_to_mb(mem_s, cpus=cpus, nodes=nodes)
+        used_sec = parse_slurm_duration(t_used)
+        lim_sec = parse_slurm_duration(t_lim)
+
+        jobs.append({
+            "jobid": jobid.strip(),
+            "partition": part.strip(),
+            "name": name.strip(),
+            "st": st_short.strip(),
+            "state": st_full.strip(),
+            "used_sec": used_sec,
+            "lim_sec": lim_sec,
+            "lim_raw": t_lim.strip(),
+            "nodes": nodes,
+            "cpus": cpus,
+            "gpus": gpus,
+            "gtype": gtype,
+            "mem_mb": mem_mb,
+            "nodelist": nodelist.strip(),
+            "submit_dt": parse_iso_dt(submit_s),
+            "start_dt": parse_iso_dt(start_s),
+            "workdir": workdir.strip(),
+        })
+
+    order = {"R": 0, "CG": 1, "PD": 2, "CF": 2, "S": 3}
+
+    def sort_key(j):
+        m = re.match(r"^(\d+)", j["jobid"])
+        num = int(m.group(1)) if m else 0
+        return (order.get(j["st"], 9), num, j["jobid"])
+
+    jobs.sort(key=sort_key)
+    return jobs, None
+
+
+def fetch_recent_jobs(user, hours, exclude_ids):
+    sacct = find_slurm_bin("sacct")
+    if not sacct:
+        return None, "sacct not found"
+
+    start_arg = "now-{}hours".format(int(hours))
+    fmt = "JobID,JobName,Partition,State,Elapsed,Timelimit,AllocCPUS,AllocTRES,ReqTRES,ExitCode,End,NodeList,WorkDir"
+    cmd = [sacct, "-u", user, "-S", start_arg, "-X", "-n", "-P", "-o", fmt]
+    rc, out, err = run_cmd(cmd)
+    if rc != 0:
+        return None, err.strip() or "sacct failed (exit {})".format(rc)
+
+    jobs = []
+    seen = set()
+    for line in out.splitlines():
+        if not line.strip():
+            continue
+        cols = line.split("|")
+        if len(cols) < 13:
+            continue
+        (jobid, name, part, state, elapsed_s, lim_s, alloc_cpus_s,
+         alloc_tres, req_tres, exit_code, end_s, nodelist, workdir) = cols[:13]
+
+        jobid = jobid.strip()
+        if not jobid or jobid in exclude_ids or jobid in seen:
+            continue
+        st_upper = state.strip().upper()
+        if st_upper in ("RUNNING", "PENDING", "COMPLETING", "CONFIGURING", "SUSPENDED"):
+            continue
+        seen.add(jobid)
+
+        tres_src = alloc_tres.strip() or req_tres.strip()
+        t_cpus, gpus, gtype, mem_mb, nodes = parse_tres(tres_src)
+        try:
+            cpus = int(alloc_cpus_s) if alloc_cpus_s.strip() else t_cpus
+        except ValueError:
+            cpus = t_cpus
+        if cpus == 0 and t_cpus > 0:
+            cpus = t_cpus
+
+        jobs.append({
+            "jobid": jobid,
+            "name": name.strip(),
+            "partition": part.strip(),
+            "state": state.strip(),
+            "elapsed_sec": parse_slurm_duration(elapsed_s),
+            "lim_sec": parse_slurm_duration(lim_s),
+            "cpus": cpus,
+            "gpus": gpus,
+            "gtype": gtype,
+            "mem_mb": mem_mb,
+            "nodes": nodes,
+            "exit_code": exit_code.strip(),
+            "end_dt": parse_iso_dt(end_s),
+            "nodelist": nodelist.strip(),
+            "workdir": workdir.strip(),
+        })
+
+    epoch = datetime.datetime(1970, 1, 1)
+    jobs.sort(key=lambda j: (j["end_dt"] or epoch, j["jobid"]), reverse=True)
+    return jobs, None
+
+
+# ---------------------------------------------------------------------------
+# Rendering Helpers
+# ---------------------------------------------------------------------------
+
+def render_progress_bar(used_sec, lim_sec, lim_raw, th, width=8):
+    if used_sec is None or lim_sec is None or lim_sec <= 0:
+        if lim_raw and lim_raw.upper() == "UNLIMITED":
+            return th.muted("─" * width + "   ∞")
+        return th.muted("─" * width + "  --")
+
+    ratio = min(1.0, max(0.0, float(used_sec) / float(lim_sec)))
+    pct = int(round(ratio * 100))
+    exact = ratio * width
+    full = int(exact)
+    rem = exact - full
+
+    if full >= width:
+        filled = "━" * width
+        empty = ""
+    elif rem >= 0.35 or (full == 0 and used_sec > 0):
+        filled = ("━" * full) + "╸"
+        empty = "─" * (width - full - 1)
+    else:
+        filled = "━" * full
+        empty = "─" * (width - full)
+
+    if ratio >= 0.85:
+        bar_col = th.red
+        pct_col = th.red_b
+    elif ratio >= 0.65:
+        bar_col = th.orange
+        pct_col = th.orange
+    else:
+        bar_col = th.green
+        pct_col = th.muted
+
+    return "{}{} {}".format(
+        bar_col(filled),
+        th.rule(empty),
+        pct_col("{:3d}%".format(pct)),
+    )
+
+
+def format_res(job, th):
+    parts = []
+    nodes = job.get("nodes", 1) or 1
+    cpus = job.get("cpus", 0) or 0
+    gpus = job.get("gpus", 0) or 0
+    gtype = job.get("gtype", "")
+    mem_str = fmt_mem(job.get("mem_mb", 0))
+
+    if nodes > 1:
+        parts.append(th.white_b("{}n·{}c".format(nodes, cpus)))
+    elif cpus > 0:
+        parts.append("{}c".format(cpus))
+
+    if gpus > 0:
+        glabel = "{}×{}".format(gpus, gtype if gtype else "GPU")
+        parts.append(th.magenta_b(glabel))
+
+    if mem_str:
+        parts.append(th.muted(mem_str))
+
+    if not parts:
+        return th.muted("--")
+    return th.muted("·").join(parts)
+
+
+def format_active_state(st, th):
+    if st == "R":
+        return th.green_b("● RUN ")
+    if st == "PD":
+        return th.yellow_b("◔ PD  ")
+    if st == "CG":
+        return th.cyan_b("◐ CG  ")
+    if st == "CF":
+        return th.cyan("◔ CF  ")
+    if st == "S":
+        return th.magenta("▪ SUS ")
+    return th.red("✗ {:<4}".format(st[:4]))
+
+
+def classify_history_state(state_str):
+    up = state_str.upper()
+    if up.startswith("COMPLETED"):
+        return "DONE"
+    if up.startswith("OUT_OF_MEMORY"):
+        return "OOM"
+    if up.startswith("TIMEOUT"):
+        return "TOUT"
+    if up.startswith("CANCELLED"):
+        return "CANC"
+    if up.startswith("FAILED") or up.startswith("NODE_FAIL") or up.startswith("BOOT_FAIL"):
+        return "FAIL"
+    if up.startswith("PREEMPTED"):
+        return "PRMP"
+    return up[:4]
+
+
+def format_history_state(kind, th):
+    if kind == "DONE":
+        return th.green("✓ DONE")
+    if kind == "FAIL":
+        return th.red_b("✗ FAIL")
+    if kind == "TOUT":
+        return th.orange("◷ TOUT")
+    if kind == "OOM":
+        return th.red_b("▲ OOM ")
+    if kind == "CANC":
+        return th.muted("⊘ CANC")
+    return th.yellow("· {:<4}".format(kind[:4]))
+
+
+def format_partition(part, th, width):
+    p = trunc_tail(part, width)
+    low = part.lower()
+    if any(tok in low for tok in ("debug", "dev", "test", "short")):
+        return th.teal(p)
+    if any(tok in low for tok in ("gpu", "cuda", "a100", "h100", "h200", "v100", "a40", "a800", "l40", "accel")):
+        return th.blue(p)
+    return th.muted(p)
+
+
+def render_header(cluster, host, accent, user, now, active_jobs, th, width):
+    badge_fn = get_badge_fn(th, accent)
+
+    left_title = " {} · {} ".format(badge_fn(cluster), th.bold(user))
+    right_title = " {} ".format(th.muted(now.strftime("%Y-%m-%d %H:%M:%S")))
+    inner_w = width - 2
+
+    dash_count = max(2, inner_w - visible_len(left_title) - visible_len(right_title) - 2)
+    top_line = "{}{}{}{}{}{}".format(
+        th.border("╭─"),
+        left_title,
+        th.border("─" * dash_count),
+        right_title,
+        th.border("─"),
+        th.border("╮"),
+    )
+
+    n_run = sum(1 for j in active_jobs if j["st"] == "R")
+    n_pd = sum(1 for j in active_jobs if j["st"] == "PD")
+    n_cg = sum(1 for j in active_jobs if j["st"] == "CG")
+    n_other = len(active_jobs) - n_run - n_pd - n_cg
+
+    run_jobs = [j for j in active_jobs if j["st"] in ("R", "CG")]
+    tot_cpus = sum(j["cpus"] for j in run_jobs)
+    tot_gpus = sum(j["gpus"] for j in run_jobs)
+    tot_mem = sum(j["mem_mb"] for j in run_jobs)
+
+    pills = [
+        th.green_b("● {} Running".format(n_run)) if n_run > 0 else th.muted("○ 0 Running"),
+        th.yellow_b("◔ {} Pending".format(n_pd)) if n_pd > 0 else th.muted("◔ 0 Pending"),
+    ]
+    if n_cg > 0:
+        pills.append(th.cyan_b("◐ {} Completing".format(n_cg)))
+    if n_other > 0:
+        pills.append(th.magenta("▪ {} Other".format(n_other)))
+
+    res_bits = []
+    if tot_cpus > 0 or tot_gpus > 0 or tot_mem > 0:
+        res_bits.append(th.white_b("{} CPU".format(tot_cpus)))
+        if tot_gpus > 0:
+            res_bits.append(th.magenta_b("{} GPU".format(tot_gpus)))
+        if tot_mem > 0:
+            res_bits.append(th.cyan("{} RAM".format(fmt_mem(tot_mem))))
+    else:
+        res_bits.append(th.muted("idle · no active allocation"))
+
+    left_body = "  " + "   ".join(pills)
+    mid_body = "  " + th.muted(" · ").join(res_bits)
+    right_body = th.muted(host) + "  "
+
+    avail = inner_w - visible_len(left_body) - visible_len(mid_body) - visible_len(right_body)
+    if avail >= 3:
+        gap1 = max(2, avail // 2)
+        gap2 = avail - gap1
+        body_content = left_body + (" " * gap1) + mid_body + (" " * gap2) + right_body
+    else:
+        combined = left_body + "  " + mid_body
+        rem = max(0, inner_w - visible_len(combined))
+        body_content = combined + (" " * rem)
+
+    mid_line = "{}{}{}".format(th.border("│"), body_content, th.border("│"))
+    bot_line = "{}{}{}".format(th.border("╰"), th.border("─" * inner_w), th.border("╯"))
+
+    return [top_line, mid_line, bot_line]
+
+
+def compute_columns(width, want_wd, force_subline_wd=False, max_jobid_len=9):
+    """Return adaptive column widths.
+
+    workdir_mode is one of:
+      - 'inline'  : rightmost column in table (width >= 115)
+      - 'subline' : subtle indented line below each job row (narrow terminals or -p)
+      - 'none'    : hidden (--no-wd)
+    """
+    indent = 2
+    gap = 2
+    w_id = max(9, min(14, max_jobid_len))
+    w_st = 6
+    w_part = 10
+    w_res = 12
+    w_time = 12
+    w_prog = 13
+    w_node = 11
+
+    if width < 94:
+        w_part = 9
+        w_res = 11
+        w_prog = 12
+        w_node = 11
+
+    fixed = indent + w_id + w_st + w_part + w_res + w_time + w_prog + w_node + gap * 7
+    rem = width - fixed
+
+    if not want_wd:
+        wd_mode = "none"
+        w_name = max(12, rem)
+        w_wd = 0
+    elif force_subline_wd or rem < 42:
+        wd_mode = "subline"
+        w_name = max(12, rem)
+        w_wd = 0
+    else:
+        wd_mode = "inline"
+        # Allocate generous width to both NAME and WORKDIR (>= 24 cols for WORKDIR)
+        w_name = max(16, min(24, int((rem - gap) * 0.42)))
+        w_wd = max(22, rem - gap - w_name)
+
+    return {
+        "id": w_id,
+        "st": w_st,
+        "name": w_name,
+        "part": w_part,
+        "res": w_res,
+        "time": w_time,
+        "prog": w_prog,
+        "node": w_node,
+        "wd": w_wd,
+        "wd_mode": wd_mode,
+    }
+
+
+def render_wd_subline(workdir, home, full_path, indent_cols, width, th):
+    if not workdir or workdir in ("(null)", "N/A"):
+        return None
+    max_w = 0 if full_path else max(24, width - indent_cols - 4)
+    disp = shorten_workdir(workdir, home, max_w, full=full_path)
+    return "{}{} {}".format(" " * indent_cols, th.rule("↳"), th.muted(disp))
+
+
+def render_active_section(active_jobs, now, home, th, width, want_wd, full_paths):
+    lines = []
+    title = "  {} {}".format(
+        th.bold("ACTIVE QUEUE"),
+        th.muted("({})".format(len(active_jobs))),
+    )
+    lines.append(title)
+
+    if not active_jobs:
+        lines.append("  " + th.rule("─" * (width - 4)))
+        lines.append("  " + th.muted("No active jobs in queue right now."))
+        return lines
+
+    max_id = max(len(j["jobid"]) for j in active_jobs)
+    cols = compute_columns(width, want_wd=want_wd, force_subline_wd=full_paths, max_jobid_len=max_id)
+
+    hdr_cells = [
+        pad_r(th.muted("JOBID"), cols["id"]),
+        pad_r(th.muted("STATE"), cols["st"]),
+        pad_r(th.muted("NAME"), cols["name"]),
+        pad_r(th.muted("PART"), cols["part"]),
+        pad_r(th.muted("RESOURCES"), cols["res"]),
+        pad_r(th.muted("TIME / LIM"), cols["time"]),
+        pad_r(th.muted("PROGRESS"), cols["prog"]),
+        pad_r(th.muted("NODE / INFO"), cols["node"]),
+    ]
+    if cols["wd_mode"] == "inline":
+        hdr_cells.append(th.muted("WORKDIR"))
+
+    lines.append("  " + "  ".join(hdr_cells))
+    lines.append("  " + th.rule("─" * (width - 4)))
+
+    bar_w = max(6, cols["prog"] - 5)
+    sub_indent = 2 + cols["id"] + 2 + cols["st"] + 2
+
+    for j in active_jobs:
+        jid_s = trunc_tail(j["jobid"], cols["id"])
+        jid_cell = th.cyan_b(jid_s) if j["st"] == "R" else th.yellow(jid_s) if j["st"] == "PD" else th.muted(jid_s)
+
+        st_cell = format_active_state(j["st"], th)
+        name_cell = th.white_b(trunc_tail(j["name"], cols["name"])) if j["st"] == "R" else trunc_tail(j["name"], cols["name"])
+        part_cell = format_partition(j["partition"], th, cols["part"])
+        res_cell = format_res(j, th)
+
+        lim_str = fmt_limit_compact(j["lim_sec"], j["lim_raw"])
+        if j["st"] == "PD":
+            time_cell = th.muted("-- / {}".format(lim_str))
+            if j["submit_dt"]:
+                wait_s = int((now - j["submit_dt"]).total_seconds())
+                prog_cell = th.yellow("wait {}".format(fmt_duration_compact(wait_s)))
+            else:
+                prog_cell = th.muted("queued")
+            reason = j["nodelist"].strip("()")
+            node_cell = th.yellow(trunc_tail(reason or "Pending", cols["node"]))
+        else:
+            used_str = fmt_duration_compact(j["used_sec"])
+            time_cell = "{} {}".format(used_str, th.muted("/ " + lim_str))
+            prog_cell = render_progress_bar(j["used_sec"], j["lim_sec"], j["lim_raw"], th, width=bar_w)
+            node_cell = th.cyan(trunc_tail(j["nodelist"], cols["node"]))
+
+        row = [
+            pad_r(jid_cell, cols["id"]),
+            pad_r(st_cell, cols["st"]),
+            pad_r(name_cell, cols["name"]),
+            pad_r(part_cell, cols["part"]),
+            pad_r(res_cell, cols["res"]),
+            pad_r(time_cell, cols["time"]),
+            pad_r(prog_cell, cols["prog"]),
+            pad_r(node_cell, cols["node"]),
+        ]
+        if cols["wd_mode"] == "inline":
+            wd = shorten_workdir(j["workdir"], home, cols["wd"], full=False)
+            row.append(th.muted(wd))
+
+        lines.append("  " + "  ".join(row))
+        if cols["wd_mode"] == "subline":
+            sub = render_wd_subline(j["workdir"], home, full_paths, sub_indent, width, th)
+            if sub:
+                lines.append(sub)
+
+    return lines
+
+
+def render_history_section(recent_jobs, hours_label, limit, show_all, now, home, th, width, want_wd, full_paths):
+    lines = []
+    total = len(recent_jobs)
+
+    counts = {"DONE": 0, "FAIL": 0, "TOUT": 0, "OOM": 0, "CANC": 0}
+    for j in recent_jobs:
+        k = classify_history_state(j["state"])
+        if k in counts:
+            counts[k] += 1
+
+    stat_bits = []
+    if counts["DONE"]:
+        stat_bits.append(th.green("✓ {}".format(counts["DONE"])))
+    if counts["FAIL"]:
+        stat_bits.append(th.red_b("✗ {}".format(counts["FAIL"])))
+    if counts["OOM"]:
+        stat_bits.append(th.red_b("▲ {} OOM".format(counts["OOM"])))
+    if counts["TOUT"]:
+        stat_bits.append(th.orange("◷ {} timeout".format(counts["TOUT"])))
+    if counts["CANC"]:
+        stat_bits.append(th.muted("⊘ {}".format(counts["CANC"])))
+
+    shown = recent_jobs if show_all else recent_jobs[:limit]
+    count_note = ""
+    if not show_all and total > limit:
+        count_note = th.muted("  showing {} of {} · j -a for all".format(len(shown), total))
+
+    header_str = "  {} {}{}{}".format(
+        th.bold("RECENT HISTORY"),
+        th.muted("· " + hours_label),
+        ("   " + "  ".join(stat_bits)) if stat_bits else "",
+        count_note,
+    )
+    lines.append(header_str)
+
+    if not recent_jobs:
+        lines.append("  " + th.rule("─" * (width - 4)))
+        lines.append("  " + th.muted("No finished jobs in {}  (try: j -H 168 for 7 days)".format(hours_label)))
+        return lines
+
+    max_id = max(len(j["jobid"]) for j in shown)
+    cols = compute_columns(width, want_wd=want_wd, force_subline_wd=full_paths, max_jobid_len=max_id)
+
+    hdr_cells = [
+        pad_r(th.muted("JOBID"), cols["id"]),
+        pad_r(th.muted("STATE"), cols["st"]),
+        pad_r(th.muted("NAME"), cols["name"]),
+        pad_r(th.muted("PART"), cols["part"]),
+        pad_r(th.muted("RESOURCES"), cols["res"]),
+        pad_r(th.muted("ELAPSED"), cols["time"]),
+        pad_r(th.muted("ENDED"), cols["prog"]),
+        pad_r(th.muted("NODE / EXIT"), cols["node"]),
+    ]
+    if cols["wd_mode"] == "inline":
+        hdr_cells.append(th.muted("WORKDIR"))
+
+    lines.append("  " + "  ".join(hdr_cells))
+    lines.append("  " + th.rule("─" * (width - 4)))
+
+    sub_indent = 2 + cols["id"] + 2 + cols["st"] + 2
+
+    for j in shown:
+        kind = classify_history_state(j["state"])
+        is_bad = kind in ("FAIL", "OOM", "TOUT")
+        is_canc = kind == "CANC"
+
+        jid_s = trunc_tail(j["jobid"], cols["id"])
+        jid_cell = th.red(jid_s) if is_bad else th.muted(jid_s)
+        st_cell = format_history_state(kind, th)
+
+        name_s = trunc_tail(j["name"], cols["name"])
+        name_cell = th.red(name_s) if is_bad else (th.muted(name_s) if is_canc else name_s)
+
+        part_cell = format_partition(j["partition"], th, cols["part"])
+        res_cell = format_res(j, th)
+
+        el_str = fmt_duration_compact(j["elapsed_sec"])
+        lim_str = fmt_limit_compact(j["lim_sec"])
+        time_cell = "{} {}".format(
+            th.muted(el_str) if is_canc else el_str,
+            th.muted("/ " + lim_str),
+        )
+
+        ended_str = fmt_ago(j["end_dt"], now)
+        if j["end_dt"]:
+            ended_full = "{} {}".format(ended_str, th.muted(j["end_dt"].strftime("%H:%M")))
+            if visible_len(ended_full) <= cols["prog"]:
+                ended_cell = ended_full
+            else:
+                ended_cell = th.muted(ended_str)
+        else:
+            ended_cell = th.muted("--")
+
+        ec = j.get("exit_code", "0:0")
+        ec_main = ec.split(":")[0] if ec else "0"
+        node_raw = j.get("nodelist", "")
+        if node_raw in ("None assigned", "N/A", ""):
+            node_raw = ""
+        if is_bad and ec_main not in ("0", ""):
+            node_cell = th.red_b(trunc_tail("exit {}".format(ec_main), cols["node"]))
+        elif is_canc:
+            node_cell = th.muted("cancelled")
+        elif node_raw:
+            node_cell = th.muted(trunc_tail(node_raw, cols["node"]))
+        else:
+            node_cell = th.muted("--")
+
+        row = [
+            pad_r(jid_cell, cols["id"]),
+            pad_r(st_cell, cols["st"]),
+            pad_r(name_cell, cols["name"]),
+            pad_r(part_cell, cols["part"]),
+            pad_r(res_cell, cols["res"]),
+            pad_r(time_cell, cols["time"]),
+            pad_r(ended_cell, cols["prog"]),
+            pad_r(node_cell, cols["node"]),
+        ]
+        if cols["wd_mode"] == "inline":
+            wd = shorten_workdir(j["workdir"], home, cols["wd"], full=False)
+            row.append(th.muted(wd))
+
+        lines.append("  " + "  ".join(row))
+        if cols["wd_mode"] == "subline":
+            sub = render_wd_subline(j["workdir"], home, full_paths, sub_indent, width, th)
+            if sub:
+                lines.append(sub)
+
+    return lines
+
+
+# ---------------------------------------------------------------------------
+# Single-Job Detail Card (j <JOBID> / j -d <JOBID>)
+# ---------------------------------------------------------------------------
+
+def parse_scontrol_kv(text):
+    """Parse key=value pairs from `scontrol show job -o`."""
+    data = {}
+    tokens = re.split(r"\s+(?=[A-Za-z][A-Za-z0-9_:]*=)", text.strip())
+    for tok in tokens:
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            data[k.strip()] = v.strip()
+    return data
+
+
+def render_job_detail(jobid, th, width):
+    cluster, _, accent = detect_cluster()
+    scontrol = find_slurm_bin("scontrol")
+    sacct = find_slurm_bin("sacct")
+
+    info = {}
+    source = ""
+    if scontrol:
+        rc, out, _ = run_cmd([scontrol, "show", "job", "-o", jobid])
+        if rc == 0 and out.strip():
+            first_line = out.strip().splitlines()[0]
+            info = parse_scontrol_kv(first_line)
+            source = "scontrol"
+
+    sacct_info = {}
+    if sacct:
+        fmt = "JobID,JobName,User,Partition,State,ExitCode,Elapsed,Timelimit,Submit,Start,End,AllocTRES,ReqTRES,NodeList,WorkDir,Comment"
+        rc, out, _ = run_cmd([sacct, "-j", jobid, "-X", "-n", "-P", "-o", fmt])
+        if rc == 0 and out.strip():
+            cols = out.strip().splitlines()[0].split("|")
+            keys = fmt.split(",")
+            for k, v in zip(keys, cols):
+                sacct_info[k] = v.strip()
+            if not source:
+                source = "sacct"
+
+    if not info and not sacct_info:
+        print(th.red_b("Job '{}' not found in scontrol or sacct.".format(jobid)))
+        return 1
+
+    def pick(k_sc, k_sa, default="--"):
+        v = info.get(k_sc) or sacct_info.get(k_sa) or default
+        return v if v not in ("", "(null)", "Unknown") else default
+
+    name = pick("JobName", "JobName")
+    state = pick("JobState", "State")
+    part = pick("Partition", "Partition")
+    node = pick("NodeList", "NodeList")
+    reason = info.get("Reason", "")
+    tres = info.get("TRES") or sacct_info.get("AllocTRES") or sacct_info.get("ReqTRES") or "--"
+    runtime = pick("RunTime", "Elapsed")
+    timelim = pick("TimeLimit", "Timelimit")
+    submit_t = pick("SubmitTime", "Submit")
+    start_t = pick("StartTime", "Start")
+    end_t = pick("EndTime", "End")
+    exit_c = pick("ExitCode", "ExitCode")
+    workdir = pick("WorkDir", "WorkDir")
+    cmd_path = info.get("Command", "")
+    stdout_p = info.get("StdOut", "")
+    stderr_p = info.get("StdErr", "")
+    dep = info.get("Dependency", "")
+
+    badge_fn = get_badge_fn(th, accent)
+    box_w = min(width, 114)
+    inner_w = box_w - 2
+    title = " {} · Job {} ".format(badge_fn(cluster), th.white_b(jobid))
+    src_tag = " {} ".format(th.muted(source))
+    dashes = max(2, inner_w - visible_len(title) - visible_len(src_tag) - 2)
+
+    print("{}{}{}{}{}{}".format(
+        th.border("╭─"), title, th.border("─" * dashes), src_tag, th.border("─"), th.border("╮")
+    ))
+
+    st_up = state.upper()
+    if "RUNNING" in st_up:
+        st_fmt = th.green_b("● " + state)
+    elif "PENDING" in st_up:
+        st_fmt = th.yellow_b("◔ " + state)
+    elif "COMPLETED" in st_up:
+        st_fmt = th.green("✓ " + state)
+    elif "FAIL" in st_up or "OOM" in st_up or "OUT_OF_MEMORY" in st_up:
+        st_fmt = th.red_b("✗ " + state)
+    elif "TIMEOUT" in st_up:
+        st_fmt = th.orange("◷ " + state)
+    elif "CANCEL" in st_up:
+        st_fmt = th.muted("⊘ " + state)
+    else:
+        st_fmt = th.cyan(state)
+
+    rows = [
+        ("Name", th.white_b(name)),
+        ("State", st_fmt + (("  " + th.yellow("({})".format(reason))) if reason and reason != "None" else "")),
+        ("Partition", th.blue(part)),
+        ("NodeList", th.cyan(node)),
+        ("TRES", tres),
+        ("Time", "{} / {}".format(runtime, timelim)),
+        ("Submit", submit_t),
+        ("Start", start_t),
+        ("End", end_t),
+        ("ExitCode", th.red_b(exit_c) if exit_c not in ("0:0", "--") else th.green(exit_c)),
+        ("WorkDir", workdir),
+    ]
+    if dep and dep != "(null)":
+        rows.append(("Dependency", th.yellow(dep)))
+    if cmd_path and cmd_path != "(null)":
+        rows.append(("Command", cmd_path))
+    for label, fpath in (("StdOut", stdout_p), ("StdErr", stderr_p)):
+        if fpath and fpath != "(null)":
+            extra = ""
+            if os.path.isfile(fpath):
+                try:
+                    st = os.stat(fpath)
+                    sz = st.st_size
+                    sz_s = "{}B".format(sz) if sz < 1024 else (
+                        "{:.1f}K".format(sz / 1024.0) if sz < 1024 * 1024 else "{:.1f}M".format(sz / (1024.0 * 1024.0))
+                    )
+                    mt = datetime.datetime.fromtimestamp(st.st_mtime).strftime("%m-%d %H:%M")
+                    extra = " " + th.muted("({}, {})".format(sz_s, mt))
+                except OSError:
+                    pass
+            rows.append((label, fpath + extra))
+
+    label_w = 12
+    val_max = max(20, inner_w - label_w - 5)
+    for k, v in rows:
+        if visible_len(v) <= val_max:
+            line_body = "  {}  {}".format(pad_r(th.muted(k), label_w), v)
+            pad = max(0, inner_w - visible_len(line_body))
+            print("{}{}{}{}".format(th.border("│"), line_body, " " * pad, th.border("│")))
+        else:
+            plain = ANSI_RE.sub("", v)
+            chunks = [plain[i : i + val_max] for i in range(0, len(plain), val_max)]
+            for idx, chunk in enumerate(chunks):
+                lbl = pad_r(th.muted(k), label_w) if idx == 0 else (" " * label_w)
+                line_body = "  {}  {}".format(lbl, chunk)
+                pad = max(0, inner_w - visible_len(line_body))
+                print("{}{}{}{}".format(th.border("│"), line_body, " " * pad, th.border("│")))
+
+    print("{}{}{}".format(th.border("╰"), th.border("─" * inner_w), th.border("╯")))
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Main Dashboard Render & CLI
+# ---------------------------------------------------------------------------
+
+def env_int(name, default):
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+def render_dashboard(args, th):
+    user = args.user or getpass.getuser()
+    cluster, host, accent = detect_cluster()
+    home = os.path.expanduser("~")
+    now = datetime.datetime.now()
+    width = get_term_width()
+
+    active_jobs, err = fetch_active_jobs(user)
+    if err is not None:
+        return th.red_b("Error querying squeue: {}".format(err)), 1
+
+    want_wd = not args.no_wd
+    full_paths = args.paths
+
+    out_lines = []
+    out_lines.extend(render_header(cluster, host, accent, user, now, active_jobs, th, width))
+    out_lines.append("")
+    out_lines.extend(render_active_section(active_jobs, now, home, th, width, want_wd, full_paths))
+
+    if not args.queue:
+        exclude_ids = set(j["jobid"] for j in active_jobs)
+        hours = args.hours
+        hours_label = "last {}h".format(hours) if hours < 48 else "last {}d".format(hours // 24)
+        recent_jobs, r_err = fetch_recent_jobs(user, hours, exclude_ids)
+
+        if (r_err is None and not active_jobs and not recent_jobs
+                and not args.hours_explicit and hours < 168):
+            recent_7d, r7_err = fetch_recent_jobs(user, 168, exclude_ids)
+            if r7_err is None and recent_7d:
+                recent_jobs = recent_7d
+                hours_label = "last 7d (idle in 24h)"
+
+        out_lines.append("")
+        if r_err is not None:
+            out_lines.append("  " + th.muted("Recent history unavailable: {}".format(r_err)))
+        else:
+            out_lines.extend(
+                render_history_section(
+                    recent_jobs, hours_label, args.limit, args.all, now, home, th, width, want_wd, full_paths
+                )
+            )
+
+    if sys.stdout.isatty() and not args.watch:
+        out_lines.append("")
+        out_lines.append("  " + th.muted("j <id> detail · j -q queue · j -p full paths · j -H 168 7d · j -a all · j -w watch"))
+
+    return "\n".join(out_lines), 0
+
+
+def build_parser():
+    default_limit = max(1, env_int("J_HISTORY_LIMIT", 8))
+    default_watch = max(5, env_int("J_WATCH_INTERVAL", 15))
+    min_watch = max(2, env_int("J_WATCH_MIN", 5))
+
+    p = argparse.ArgumentParser(
+        prog="j",
+        description="A clean, modern Slurm job status dashboard for HPC clusters.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "examples:\n"
+            "  j               Show active queue + recent 24h history with workdirs\n"
+            "  j 123456        Inspect full detail card for a specific job\n"
+            "  j -q            Active queue only (skip sacct, fastest)\n"
+            "  j -p            Show full untruncated working directory paths\n"
+            "  j -H 168        Show recent history for the past 7 days\n"
+            "  j -a            Show all recent jobs without row limit\n"
+            "  j -w            Live watch mode (refresh every {}s, min {}s)\n"
+            "\n"
+            "environment variables:\n"
+            "  J_CLUSTER         Custom cluster display name (default: SLURM_CLUSTER_NAME or hostname)\n"
+            "  J_COLOR           Header accent color: cyan, magenta, blue, green, yellow\n"
+            "  J_HISTORY_HOURS   Default history lookback in hours (default: 24)\n"
+            "  J_HISTORY_LIMIT   Default max history rows (default: 8)\n"
+            "  J_WATCH_INTERVAL  Default watch interval in seconds (default: 15)\n"
+            "  J_WATCH_MIN       Minimum allowed watch interval in seconds (default: 5)\n"
+            "  NO_COLOR          Disable ANSI colors when set\n"
+        ).format(default_watch, min_watch),
+    )
+    p.add_argument("jobid", nargs="?", default=None, help="optional job ID to inspect in detail")
+    p.add_argument("-q", "--queue", action="store_true", help="show active queue only (skip sacct history)")
+    p.add_argument("-H", "--hours", type=int, default=None, help="history lookback window in hours (default: 24)")
+    p.add_argument("-n", "--limit", type=int, default=default_limit, help="max recent history rows to display (default: {})".format(default_limit))
+    p.add_argument("-a", "--all", action="store_true", help="show all recent jobs (no row cap)")
+    p.add_argument("-p", "--paths", action="store_true", help="show full untruncated working directory under each job")
+    p.add_argument("-W", "--no-wd", action="store_true", help="hide working directory column/sublines")
+    p.add_argument("-d", "--detail", metavar="JOBID", help="show detailed info card for a specific job ID")
+    p.add_argument("-u", "--user", default=None, help="Slurm username (default: current user)")
+    p.add_argument("-w", "--watch", nargs="?", const=default_watch, type=int, metavar="SEC",
+                   help="auto-refresh dashboard every SEC seconds (default: {}, min: {})".format(default_watch, min_watch))
+    p.add_argument("--color", action="store_true", help="force ANSI colors even when piped")
+    p.add_argument("--no-color", action="store_true", help="disable ANSI colors")
+    p.add_argument("-V", "--version", action="version", version="j {}".format(VERSION))
+    return p
+
+
+def main():
+    parser = build_parser()
+    args = parser.parse_args()
+
+    default_hours = max(1, env_int("J_HISTORY_HOURS", 24))
+    min_watch = max(2, env_int("J_WATCH_MIN", 5))
+
+    args.hours_explicit = args.hours is not None
+    if args.hours is None:
+        args.hours = default_hours
+    elif args.hours < 1:
+        args.hours = 1
+
+    use_color = (
+        not args.no_color
+        and os.environ.get("NO_COLOR") is None
+        and (args.color or sys.stdout.isatty())
+    )
+    th = Theme(use_color)
+
+    target_job = args.detail or args.jobid
+    if target_job:
+        sys.exit(render_job_detail(target_job, th, get_term_width()))
+
+    if args.watch is not None:
+        interval = max(min_watch, int(args.watch))
+        try:
+            while True:
+                body, rc = render_dashboard(args, th)
+                if sys.stdout.isatty():
+                    sys.stdout.write("\x1b[2J\x1b[H")
+                print(body)
+                print("\n  " + th.muted("Refreshing every {}s · Ctrl+C to exit".format(interval)))
+                sys.stdout.flush()
+                time.sleep(interval)
+        except KeyboardInterrupt:
+            print("")
+            sys.exit(0)
+
+    body, rc = render_dashboard(args, th)
+    print(body)
+    sys.exit(rc)
+
+
+if __name__ == "__main__":
+    main()
