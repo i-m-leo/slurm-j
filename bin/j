@@ -404,7 +404,8 @@ def fetch_active_jobs(user):
         return None, "squeue not found in PATH or standard Slurm directories"
 
     sep = "\x1f"
-    fields = ["%i", "%P", "%j", "%t", "%T", "%M", "%l", "%D", "%C", "%m", "%b", "%R", "%V", "%S", "%Z"]
+    # Keep %b (TRES_PER_NODE) last: older Slurm (e.g. 18.08) swallows the delimiter after %b
+    fields = ["%i", "%P", "%j", "%t", "%T", "%M", "%l", "%D", "%C", "%m", "%R", "%V", "%S", "%Z", "%b"]
     cmd = [squeue, "-u", user, "-h", "-o", sep.join(fields)]
     rc, out, err = run_cmd(cmd)
     if rc != 0:
@@ -418,7 +419,7 @@ def fetch_active_jobs(user):
         if len(cols) < len(fields):
             cols += [""] * (len(fields) - len(cols))
         (jobid, part, name, st_short, st_full, t_used, t_lim,
-         nodes_s, cpus_s, mem_s, gres_s, nodelist, submit_s, start_s, workdir) = cols[:15]
+         nodes_s, cpus_s, mem_s, nodelist, submit_s, start_s, workdir, gres_s) = cols[:15]
 
         try:
             nodes = int(nodes_s)
@@ -470,7 +471,7 @@ def fetch_recent_jobs(user, hours, exclude_ids):
     if not sacct:
         return None, "sacct not found"
 
-    start_arg = "now-{}hours".format(int(hours))
+    start_arg = (datetime.datetime.now() - datetime.timedelta(hours=int(hours))).strftime("%Y-%m-%dT%H:%M:%S")
     fmt = "JobID,JobName,Partition,State,Elapsed,Timelimit,AllocCPUS,AllocTRES,ReqTRES,ExitCode,End,NodeList,WorkDir"
     cmd = [sacct, "-u", user, "-S", start_arg, "-X", "-n", "-P", "-o", fmt]
     rc, out, err = run_cmd(cmd)
