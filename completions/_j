@@ -9,6 +9,11 @@ _j() {
         '(-p --paths)'{-p,--paths}'[Show full untruncated working directory under each job]' \
         '(-W --no-wd)'{-W,--no-wd}'[Hide working directory column/sublines]' \
         '(-d --detail)'{-d,--detail}'[Show detailed info card for a specific job ID]:jobid:' \
+        '(-l --log)'{-l,--log}'[Directly read and follow job stdout (polls every 5s)]' \
+        '(-e --stderr)'{-e,--stderr}'[Read StdErr instead of StdOut with -l]' \
+        '(-i --interval)'{-i,--interval}'[Stdout refresh interval in seconds for -l]:seconds:(1 2 3 5 10 15)' \
+        '(-N --lines)'{-N,--lines}'[Number of trailing lines to show initially with -l]:lines:(20 40 80 100 200)' \
+        '(-1 --once)'{-1,--once}'[Print stdout once with -l and exit]' \
         '(-u --user)'{-u,--user}'[Slurm username]:user:_users' \
         '(-w --watch)'{-w,--watch}'[Auto-refresh interval in seconds]::seconds:(10 15 30 60)' \
         '--color[Force ANSI colors even when piped]' \

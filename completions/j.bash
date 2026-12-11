@@ -7,7 +7,7 @@ _slurm_j_complete() {
     COMPREPLY=()
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
-    opts="-q --queue -H --hours -n --limit -a --all -p --paths -W --no-wd -d --detail -u --user -w --watch --color --no-color -V --version -h --help"
+    opts="-q --queue -H --hours -n --limit -a --all -p --paths -W --no-wd -d --detail -l --log -e --stderr -i --interval -N --lines -1 --once -u --user -w --watch --color --no-color -V --version -h --help"
 
     case "$prev" in
         -H|--hours)
@@ -20,6 +20,14 @@ _slurm_j_complete() {
             ;;
         -w|--watch)
             COMPREPLY=( $(compgen -W "10 15 30 60" -- "$cur") )
+            return 0
+            ;;
+        -i|--interval)
+            COMPREPLY=( $(compgen -W "1 2 3 5 10 15" -- "$cur") )
+            return 0
+            ;;
+        -N|--lines)
+            COMPREPLY=( $(compgen -W "20 40 80 100 200" -- "$cur") )
             return 0
             ;;
         -d|--detail)

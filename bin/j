@@ -16,7 +16,7 @@ import subprocess
 import sys
 import time
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 SLURM_SEARCH_DIRS = (
@@ -1141,6 +1141,266 @@ def render_job_detail(jobid, th, width):
 
 
 # ---------------------------------------------------------------------------
+# Direct StdOut / StdErr Log Reader (GPFS/Lustre/NFS-safe polling)
+# ---------------------------------------------------------------------------
+
+def resolve_job_log_path(jobid, use_stderr=False):
+    """Resolve (log_path, job_name, state, workdir) for a job ID."""
+    scontrol = find_slurm_bin("scontrol")
+    sacct = find_slurm_bin("sacct")
+
+    info = {}
+    if scontrol:
+        rc, out, _ = run_cmd([scontrol, "show", "job", "-o", jobid])
+        if rc == 0 and out.strip():
+            info = parse_scontrol_kv(out.strip().splitlines()[0])
+
+    sacct_info = {}
+    if not info and sacct:
+        fmt = "JobID,JobName,State,WorkDir"
+        rc, out, _ = run_cmd([sacct, "-j", jobid, "-X", "-n", "-P", "-o", fmt])
+        if rc == 0 and out.strip():
+            cols = out.strip().splitlines()[0].split("|")
+            for k, v in zip(fmt.split(","), cols):
+                sacct_info[k] = v.strip()
+
+    if not info and not sacct_info:
+        return None, None, None, None
+
+    name = info.get("JobName") or sacct_info.get("JobName") or "--"
+    state = info.get("JobState") or sacct_info.get("State") or "--"
+    workdir = info.get("WorkDir") or sacct_info.get("WorkDir") or ""
+
+    key = "StdErr" if use_stderr else "StdOut"
+    fpath = info.get(key, "")
+    if fpath in ("", "(null)", "Unknown"):
+        fpath = ""
+
+    # Fallback for completed jobs purged from scontrol: <WorkDir>/slurm-<jobid>.out
+    if not fpath and workdir and workdir not in ("(null)", "N/A"):
+        cand = os.path.join(workdir, "slurm-{}.out".format(jobid))
+        if os.path.isfile(cand):
+            fpath = cand
+
+    return fpath, name, state, workdir
+
+
+def get_job_state_brief(jobid):
+    """Lightweight state check for an active/recent job."""
+    squeue = find_slurm_bin("squeue")
+    if squeue:
+        rc, out, _ = run_cmd([squeue, "-j", jobid, "-h", "-o", "%T"])
+        if rc == 0 and out.strip():
+            return out.strip().splitlines()[0].strip()
+    sacct = find_slurm_bin("sacct")
+    if sacct:
+        rc, out, _ = run_cmd([sacct, "-j", jobid, "-X", "-n", "-P", "-o", "State"])
+        if rc == 0 and out.strip():
+            return out.strip().splitlines()[0].strip()
+    return ""
+
+
+def read_tail_lines(fpath, num_lines):
+    """Open fpath fresh, read last `num_lines` lines, and return (text, offset, inode)."""
+    st = os.stat(fpath)
+    size = st.st_size
+    inode = st.st_ino
+    if size == 0:
+        return "", 0, inode
+
+    # Read from end in 64 KiB chunks until we have enough newlines
+    chunk_size = 65536
+    with open(fpath, "rb") as f:
+        if num_lines <= 0:
+            data = f.read()
+            return data.decode("utf-8", errors="replace"), len(data), inode
+
+        pos = size
+        buf = b""
+        nl_count = 0
+        while pos > 0 and nl_count <= num_lines:
+            read_sz = min(chunk_size, pos)
+            pos -= read_sz
+            f.seek(pos)
+            chunk = f.read(read_sz)
+            buf = chunk + buf
+            nl_count = buf.count(b"\n")
+            if pos == 0:
+                break
+
+        lines = buf.splitlines(True)
+        tail = b"".join(lines[-num_lines:]) if len(lines) > num_lines else buf
+        return tail.decode("utf-8", errors="replace"), size, inode
+
+
+def read_appended(fpath, offset, prev_inode):
+    """Re-open fpath fresh (bypassing stale inotify/page-cache assumptions) and read new bytes."""
+    # Touch parent dir stat to encourage parallel FS (GPFS/Lustre/NFS) metadata refresh
+    parent = os.path.dirname(fpath)
+    if parent:
+        try:
+            os.stat(parent)
+        except OSError:
+            pass
+
+    st = os.stat(fpath)
+    size = st.st_size
+    inode = st.st_ino
+
+    if prev_inode is not None and inode != prev_inode:
+        offset = 0
+    elif size < offset:
+        offset = 0
+
+    if size <= offset:
+        return "", offset, inode, (size < offset)
+
+    with open(fpath, "rb") as f:
+        f.seek(offset)
+        data = f.read(size - offset)
+        new_offset = offset + len(data)
+    return data.decode("utf-8", errors="replace"), new_offset, inode, False
+
+
+def follow_job_log(jobid, args, th, width):
+    user = args.user or getpass.getuser()
+    if not jobid:
+        active_jobs, err = fetch_active_jobs(user)
+        if err is not None:
+            print(th.red_b("Error querying squeue: {}".format(err)))
+            return 1
+        if not active_jobs:
+            print(th.yellow("No active jobs found. Specify a JobID: j -l <JOBID>"))
+            return 1
+        running = [j for j in active_jobs if j["st"] == "R"]
+        picks = running if len(running) == 1 else (active_jobs if len(active_jobs) == 1 else [])
+        if len(picks) == 1:
+            jobid = picks[0]["jobid"]
+        else:
+            print(th.yellow("Multiple active jobs found. Please specify a JobID:"))
+            for j in active_jobs:
+                print("  {}  {}  {}".format(th.cyan_b(j["jobid"]), j["st"], j["name"]))
+            return 1
+
+    fpath, name, state, workdir = resolve_job_log_path(jobid, use_stderr=args.stderr)
+    if name is None:
+        print(th.red_b("Job '{}' not found in scontrol or sacct.".format(jobid)))
+        return 1
+    if not fpath:
+        print(th.red_b("No {} path found for job {} ({}).".format(
+            "StdErr" if args.stderr else "StdOut", jobid, name
+        )))
+        if workdir:
+            print(th.muted("  WorkDir: {}".format(workdir)))
+        return 1
+
+    cluster, _, accent = detect_cluster()
+    badge_fn = get_badge_fn(th, accent)
+    interval = max(1, int(args.interval))
+    stream_label = "StdErr" if args.stderr else "StdOut"
+    mode_tag = "once" if args.once else "poll {}s".format(interval)
+
+    box_w = min(width, 114)
+    inner_w = box_w - 2
+    title = " {} · {} {} ({}) ".format(badge_fn(cluster), th.white_b(jobid), th.bold(name), stream_label)
+    right = " {} ".format(th.muted(mode_tag))
+    dashes = max(2, inner_w - visible_len(title) - visible_len(right) - 2)
+    print("{}{}{}{}{}{}".format(
+        th.border("╭─"), title, th.border("─" * dashes), right, th.border("─"), th.border("╮")
+    ))
+    path_line = "  {}  {}".format(th.muted("File"), fpath)
+    if visible_len(path_line) > inner_w:
+        path_line = "  {}  {}".format(th.muted("File"), trunc_head(fpath, inner_w - 8))
+    pad = max(0, inner_w - visible_len(path_line))
+    print("{}{}{}{}".format(th.border("│"), path_line, " " * pad, th.border("│")))
+    print("{}{}{}".format(th.border("╰"), th.border("─" * inner_w), th.border("╯")))
+    sys.stdout.flush()
+
+    offset = 0
+    inode = None
+    initialized = False
+
+    if os.path.isfile(fpath):
+        try:
+            text, offset, inode = read_tail_lines(fpath, args.lines)
+            initialized = True
+            if text:
+                sys.stdout.write(text)
+                if not text.endswith("\n"):
+                    sys.stdout.write("\n")
+                sys.stdout.flush()
+            else:
+                print(th.muted("[empty file, waiting for output...]"))
+                sys.stdout.flush()
+        except OSError as exc:
+            print(th.red("Error reading {}: {}".format(fpath, exc)))
+            return 1
+    else:
+        if args.once:
+            print(th.yellow("File does not exist yet: {}".format(fpath)))
+            return 1
+        print(th.muted("[waiting for {} to appear (checking every {}s)...]".format(fpath, interval)))
+        sys.stdout.flush()
+
+    if args.once:
+        return 0
+
+    last_state_check = time.time()
+    state_check_every = max(15, interval * 3)
+    finished_states = ("COMPLETED", "FAILED", "CANCELLED", "TIMEOUT", "OUT_OF_MEMORY", "NODE_FAIL", "BOOT_FAIL")
+
+    try:
+        while True:
+            time.sleep(interval)
+
+            if not initialized:
+                if os.path.isfile(fpath):
+                    try:
+                        text, offset, inode = read_tail_lines(fpath, args.lines)
+                        initialized = True
+                        if text:
+                            sys.stdout.write(text)
+                            if not text.endswith("\n"):
+                                sys.stdout.write("\n")
+                            sys.stdout.flush()
+                    except OSError:
+                        pass
+            else:
+                try:
+                    chunk, offset, inode, reset = read_appended(fpath, offset, inode)
+                    if reset:
+                        sys.stdout.write(th.muted("\n[file truncated/rotated — reading from start]\n"))
+                    if chunk:
+                        sys.stdout.write(chunk)
+                        sys.stdout.flush()
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    pass
+
+            now_ts = time.time()
+            if now_ts - last_state_check >= state_check_every:
+                last_state_check = now_ts
+                cur_state = get_job_state_brief(jobid)
+                if cur_state and any(cur_state.upper().startswith(s) for s in finished_states):
+                    # One final read after brief flush grace
+                    time.sleep(1)
+                    if initialized and os.path.isfile(fpath):
+                        try:
+                            chunk, offset, inode, _ = read_appended(fpath, offset, inode)
+                            if chunk:
+                                sys.stdout.write(chunk)
+                        except OSError:
+                            pass
+                    print("\n" + th.muted("[job {} finished: {}]".format(jobid, cur_state)))
+                    sys.stdout.flush()
+                    return 0
+    except KeyboardInterrupt:
+        print("\n" + th.muted("[stopped]"))
+        return 0
+
+
+# ---------------------------------------------------------------------------
 # Main Dashboard Render & CLI
 # ---------------------------------------------------------------------------
 
@@ -1198,7 +1458,7 @@ def render_dashboard(args, th):
 
     if sys.stdout.isatty() and not args.watch:
         out_lines.append("")
-        out_lines.append("  " + th.muted("j <id> detail · j -q queue · j -p full paths · j -H 168 7d · j -a all · j -w watch"))
+        out_lines.append("  " + th.muted("j <id> detail · j -l <id> live log (5s) · j -q queue · j -p paths · j -H 168 7d · j -w watch"))
 
     return "\n".join(out_lines), 0
 
@@ -1207,6 +1467,7 @@ def build_parser():
     default_limit = max(1, env_int("J_HISTORY_LIMIT", 8))
     default_watch = max(5, env_int("J_WATCH_INTERVAL", 15))
     min_watch = max(2, env_int("J_WATCH_MIN", 5))
+    default_log_interval = max(1, env_int("J_LOG_INTERVAL", 5))
 
     p = argparse.ArgumentParser(
         prog="j",
@@ -1216,23 +1477,27 @@ def build_parser():
             "examples:\n"
             "  j               Show active queue + recent 24h history with workdirs\n"
             "  j 123456        Inspect full detail card for a specific job\n"
+            "  j -l 123456     Follow job stdout directly (polling every {}s, GPFS/NFS-safe)\n"
+            "  j -l 123456 -i 2  Follow job stdout with 2s refresh interval\n"
+            "  j -l 123456 -1  Print last 40 lines of job stdout once and exit\n"
             "  j -q            Active queue only (skip sacct, fastest)\n"
             "  j -p            Show full untruncated working directory paths\n"
             "  j -H 168        Show recent history for the past 7 days\n"
             "  j -a            Show all recent jobs without row limit\n"
-            "  j -w            Live watch mode (refresh every {}s, min {}s)\n"
+            "  j -w            Live dashboard watch mode (refresh every {}s, min {}s)\n"
             "\n"
             "environment variables:\n"
             "  J_CLUSTER         Custom cluster display name (default: SLURM_CLUSTER_NAME or hostname)\n"
             "  J_COLOR           Header accent color: cyan, magenta, blue, green, yellow\n"
             "  J_HISTORY_HOURS   Default history lookback in hours (default: 24)\n"
             "  J_HISTORY_LIMIT   Default max history rows (default: 8)\n"
-            "  J_WATCH_INTERVAL  Default watch interval in seconds (default: 15)\n"
+            "  J_LOG_INTERVAL    Default stdout polling interval in seconds for -l (default: 5)\n"
+            "  J_WATCH_INTERVAL  Default dashboard watch interval in seconds (default: 15)\n"
             "  J_WATCH_MIN       Minimum allowed watch interval in seconds (default: 5)\n"
             "  NO_COLOR          Disable ANSI colors when set\n"
-        ).format(default_watch, min_watch),
+        ).format(default_log_interval, default_watch, min_watch),
     )
-    p.add_argument("jobid", nargs="?", default=None, help="optional job ID to inspect in detail")
+    p.add_argument("jobid", nargs="?", default=None, help="optional job ID to inspect in detail (or follow with -l)")
     p.add_argument("-q", "--queue", action="store_true", help="show active queue only (skip sacct history)")
     p.add_argument("-H", "--hours", type=int, default=None, help="history lookback window in hours (default: 24)")
     p.add_argument("-n", "--limit", type=int, default=default_limit, help="max recent history rows to display (default: {})".format(default_limit))
@@ -1240,6 +1505,13 @@ def build_parser():
     p.add_argument("-p", "--paths", action="store_true", help="show full untruncated working directory under each job")
     p.add_argument("-W", "--no-wd", action="store_true", help="hide working directory column/sublines")
     p.add_argument("-d", "--detail", metavar="JOBID", help="show detailed info card for a specific job ID")
+    p.add_argument("-l", "--log", action="store_true", help="directly read & follow job stdout (polls every 5s by default)")
+    p.add_argument("-e", "--stderr", action="store_true", help="read StdErr instead of StdOut when using -l")
+    p.add_argument("-i", "--interval", type=int, default=default_log_interval, metavar="SEC",
+                   help="stdout refresh interval in seconds for -l (default: {})".format(default_log_interval))
+    p.add_argument("-N", "--lines", type=int, default=40, metavar="N",
+                   help="number of trailing lines to show initially with -l (default: 40)")
+    p.add_argument("-1", "--once", action="store_true", help="print stdout once with -l and exit without polling")
     p.add_argument("-u", "--user", default=None, help="Slurm username (default: current user)")
     p.add_argument("-w", "--watch", nargs="?", const=default_watch, type=int, metavar="SEC",
                    help="auto-refresh dashboard every SEC seconds (default: {}, min: {})".format(default_watch, min_watch))
@@ -1270,6 +1542,12 @@ def main():
     th = Theme(use_color)
 
     target_job = args.detail or args.jobid
+    if args.log or args.stderr:
+        # Allow `j -l 12345 -w 3` as a convenient alias for `-i 3`
+        if args.watch is not None:
+            args.interval = max(1, int(args.watch))
+        sys.exit(follow_job_log(target_job, args, th, get_term_width()))
+
     if target_job:
         sys.exit(render_job_detail(target_job, th, get_term_width()))
 

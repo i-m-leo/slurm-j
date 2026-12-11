@@ -32,6 +32,7 @@ A clean, fast, zero-dependency Slurm job status dashboard for Linux HPC clusters
 - **Working directory always visible**: Shows shortened `WORKDIR` inline on standard/wide terminals, automatically wraps onto a subtle `↳` sub-line on narrow screens, or displays full paths with `j -p`.
 - **Recent job history (`sacct`)**: Displays recently completed, failed (with exit code), timed-out, OOM, and cancelled jobs right below the active queue — with automatic 7-day fallback when your queue is idle.
 - **Single-job inspection card (`j <JOBID>`)**: Combines `scontrol` and `sacct` to show full `WorkDir`, `Command`, `StdOut`/`StdErr` paths (with file size and mtime), TRES, timestamps, and exit status.
+- **Direct stdout live reader (`j -l <JOBID>`)**: Polls and re-opens the job's `StdOut` (or `StdErr` with `-e`) every 5s by default (`-i SEC` to customize), bypassing `inotify` limitations on parallel/network filesystems like GPFS, Lustre, and NFS where `tail -f` can stall.
 - **Respectful watch mode (`j -w`)**: Auto-refreshes with a configurable minimum interval to stay friendly to shared Slurm controllers.
 
 ## Installation
@@ -74,6 +75,10 @@ autoload -Uz compinit && compinit
 ```bash
 j                # Active queue + recent 24h history with working directories
 j 482190         # Full detail card for job 482190 (alias for: j -d 482190)
+j -l 482190      # Live-follow job stdout directly (polls every 5s, GPFS/NFS-safe)
+j -l 482190 -i 2 # Live-follow stdout with a custom 2s refresh interval
+j -l 482190 -e   # Live-follow job stderr instead of stdout
+j -l 482190 -N 80 -1  # Print last 80 lines once and exit
 j -q             # Active queue only (skip sacct, fastest)
 j -p             # Show full untruncated working directory under each job
 j -W             # Hide working directory for ultra-compact tables
@@ -96,6 +101,7 @@ Customize behavior via environment variables in your `~/.bashrc` or `~/.zshrc`:
 | `J_COLOR` | `cyan` | Banner accent color (`cyan`, `magenta`, `blue`, `green`, `yellow`) |
 | `J_HISTORY_HOURS` | `24` | Default `sacct` history lookback window in hours |
 | `J_HISTORY_LIMIT` | `8` | Default maximum number of history rows shown |
+| `J_LOG_INTERVAL` | `5` | Default stdout polling interval (seconds) for `j -l` |
 | `J_WATCH_INTERVAL` | `15` | Default refresh interval (seconds) for `j -w` |
 | `J_WATCH_MIN` | `5` | Minimum allowed watch interval (seconds) |
 | `NO_COLOR` | unset | Disable ANSI color output when set ([no-color.org](https://no-color.org)) |
